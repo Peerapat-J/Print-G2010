@@ -93,29 +93,37 @@ enum Engine {
             let errPipe = Pipe(), outPipe = Pipe()
             p.standardError = errPipe
             p.standardOutput = outPipe
+            // One reader per pipe, each reading until every writer has closed it (the helper and
+            // anything it started). Reading as the helper runs matters: a pipe holds only 64 KB, and a
+            // helper that writes more would wait for a reader that only came once it had exited.
+            // The result is handed back only after both readers are done, so no bytes are lost.
             let errBuf = LineBuffer(onStderrLine)
-            errPipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil } else { errBuf.append(d) }
-            }
-            // Read stdout while the process runs too: a pipe holds only 64 KB, and a helper that
-            // writes more than that would wait for a reader that only comes once it has exited.
             let outBuf = OutputBuffer()
-            outPipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil } else { outBuf.append(d) }
+            let readers = DispatchGroup()
+            func drain(_ pipe: Pipe, _ append: @escaping @Sendable (Data) -> Void) {
+                readers.enter()
+                let handle = pipe.fileHandleForReading
+                Thread.detachNewThread {
+                    while case let data = handle.availableData, !data.isEmpty { append(data) }
+                    readers.leave()
+                }
             }
+            drain(errPipe) { errBuf.append($0) }
+            drain(outPipe) { outBuf.append($0) }
             p.terminationHandler = { proc in
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                errBuf.append(errPipe.fileHandleForReading.readDataToEndOfFile())
-                errBuf.flush()
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                outBuf.append(outPipe.fileHandleForReading.readDataToEndOfFile())
-                let out = String(data: outBuf.data, encoding: .utf8) ?? ""
-                cont.resume(returning: ProcessResult(status: proc.terminationStatus, stdout: out, stderr: errBuf.all))
+                readers.notify(queue: .global()) {
+                    errBuf.flush()
+                    let out = String(data: outBuf.data, encoding: .utf8) ?? ""
+                    cont.resume(returning: ProcessResult(status: proc.terminationStatus, stdout: out, stderr: errBuf.all))
+                }
             }
             do { try p.run() } catch {
-                cont.resume(returning: ProcessResult(status: 127, stdout: "", stderr: "\(error)"))
+                // The helper never started: close the write ends so the readers see the end.
+                try? errPipe.fileHandleForWriting.close()
+                try? outPipe.fileHandleForWriting.close()
+                readers.notify(queue: .global()) {
+                    cont.resume(returning: ProcessResult(status: 127, stdout: "", stderr: "\(error)"))
+                }
             }
         }
     }
