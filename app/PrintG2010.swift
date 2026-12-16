@@ -45,6 +45,21 @@ final class LineBuffer: @unchecked Sendable {
     }
 }
 
+/// Bytes collected from a pipe by its reading handler and, at the end, by the termination handler.
+final class OutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes = Data()
+
+    func append(_ data: Data) {
+        lock.lock(); bytes.append(data); lock.unlock()
+    }
+
+    var data: Data {
+        lock.lock(); defer { lock.unlock() }
+        return bytes
+    }
+}
+
 struct ProcessResult {
     var status: Int32
     var stdout: String
@@ -83,11 +98,20 @@ enum Engine {
                 let d = h.availableData
                 if d.isEmpty { h.readabilityHandler = nil } else { errBuf.append(d) }
             }
+            // Read stdout while the process runs too: a pipe holds only 64 KB, and a helper that
+            // writes more than that would wait for a reader that only comes once it has exited.
+            let outBuf = OutputBuffer()
+            outPipe.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                if d.isEmpty { h.readabilityHandler = nil } else { outBuf.append(d) }
+            }
             p.terminationHandler = { proc in
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 errBuf.append(errPipe.fileHandleForReading.readDataToEndOfFile())
                 errBuf.flush()
-                let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                outBuf.append(outPipe.fileHandleForReading.readDataToEndOfFile())
+                let out = String(data: outBuf.data, encoding: .utf8) ?? ""
                 cont.resume(returning: ProcessResult(status: proc.terminationStatus, stdout: out, stderr: errBuf.all))
             }
             do { try p.run() } catch {
@@ -202,7 +226,8 @@ extension Engine {
         guard await refreshQueue() else { return .missingQueue }
         let q = await run("/usr/bin/lpstat", ["-p", queue])
         if q.status != 0 { return .missingQueue }
-        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-l", "-w0"])
+        // Only the USB devices with their properties (about 1 KB), not the host controllers (100 KB).
+        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"])
         if !usb.stdout.contains("G2010") { return .offline }
         // A queue made while one unit was plugged in names that unit's serial number, and the USB
         // backend then waits for it even when another G2010 is on the cable.
