@@ -42,6 +42,19 @@ extension PrinterStatus {
     }
 }
 
+/// Shown next to the "different G2010" state: takes the serial number out of the print queue so any
+/// G2010 on the cable gets the jobs. macOS asks for an administrator password.
+struct UseAnyUnitButton: View {
+    @ObservedObject var model: PrintModel
+
+    var body: some View {
+        Button(model.changingQueue ? "Changing…" : "Use Any G2010") { model.useAnyUnit() }
+            .controlSize(.small)
+            .disabled(model.changingQueue)
+            .help("Let the print queue send to whichever G2010 is plugged in (asks for your Mac password once)")
+    }
+}
+
 // MARK: - Root
 
 struct RootView: View {
@@ -210,6 +223,7 @@ struct HomeView: View {
             if let hint = badge.hint {
                 Text(hint).font(.caption).foregroundStyle(.secondary)
             }
+            if printModel.printer == .otherUnit { UseAnyUnitButton(model: printModel) }
             Spacer(minLength: 0)
         }
         .multilineTextAlignment(.center)

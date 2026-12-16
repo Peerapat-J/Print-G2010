@@ -169,6 +169,34 @@ extension Engine {
         return serials
     }
 
+    /// The same URI without its serial number, so the USB backend takes whichever G2010 is plugged in.
+    static func anyUnitURI(_ uri: String) -> String? {
+        guard var parts = URLComponents(string: uri) else { return nil }
+        parts.queryItems = parts.queryItems?.filter { $0.name != "serial" }
+        if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
+        return parts.string
+    }
+
+    enum QueueChange { case done, cancelled, failed(String) }
+
+    /// Points the queue at any G2010 by taking the serial number out of its device URI. Changing a
+    /// queue needs an administrator, so macOS asks for the password once; after that every unit works.
+    static func useAnyUnit() async -> QueueChange {
+        guard let uri = await deviceURI(of: queue), let newURI = anyUnitURI(uri) else {
+            return .failed("Could not read the print queue's device.")
+        }
+        if newURI == uri { return .done }
+        func shell(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = "/usr/sbin/lpadmin -p \(shell(queue)) -v \(shell(newURI))"
+        let quoted = "\"" + command.replacingOccurrences(of: "\\", with: "\\\\")
+                                    .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        let r = await run("/usr/bin/osascript", ["-e", "do shell script \(quoted) with administrator privileges"])
+        if r.status == 0 { return .done }
+        // -128 is "User canceled" in the password dialog.
+        if r.stderr.contains("-128") { return .cancelled }
+        return .failed(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     /// Combines "is the G2010 on the USB bus" (printer on and cable fine) with the CUPS queue state.
     static func printerStatus() async -> PrinterStatus {
         guard await refreshQueue() else { return .missingQueue }
@@ -369,6 +397,27 @@ final class PrintModel: ObservableObject {
     /// Ticked files that are not already queued or printing, in list order.
     var selectedFiles: [URL] {
         files.filter { selected.contains($0) && !status($0).isActive }
+    }
+
+    /// True while macOS asks for the password to change the print queue.
+    @Published private(set) var changingQueue = false
+
+    /// Makes the queue send to whichever G2010 is plugged in (see `Engine.useAnyUnit`).
+    func useAnyUnit() {
+        guard !changingQueue else { return }
+        changingQueue = true
+        Task {
+            let result = await Engine.useAnyUnit()
+            changingQueue = false
+            switch result {
+            case .done:
+                printer = await Engine.printerStatus()
+            case .cancelled:
+                break
+            case .failed(let why):
+                if !running { state = .failed("Could not change the print queue. " + why) }
+            }
+        }
     }
 
     func monitorPrinter() async {
@@ -814,6 +863,7 @@ struct ContentView: View {
             Circle().fill(badge.color).frame(width: 9, height: 9)
             Text(badge.hint.map { "\(badge.title). \($0)" } ?? badge.title)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            if model.printer == .otherUnit { UseAnyUnitButton(model: model) }
         }
     }
 
