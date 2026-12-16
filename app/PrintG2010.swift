@@ -109,6 +109,9 @@ enum PrinterStatus: Equatable {
     case ready
     case printing
     case offline
+    /// A G2010 is plugged in, but not the one whose serial number the queue names: the jobs would
+    /// wait for the other unit for ever.
+    case otherUnit
     case stopped
     case missingQueue
 
@@ -135,13 +138,51 @@ extension Engine {
         return true
     }
 
+    /// The queue's device URI: "device for Canon_G2010_series: usb://Canon/G2010%20series?serial=...".
+    static func deviceURI(of queue: String) async -> String? {
+        let r = await run("/usr/bin/lpstat", ["-v", queue])
+        let prefix = "device for \(queue): "
+        return r.stdout.split(separator: "\n").first { $0.hasPrefix(prefix) }
+            .map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// The serial number a device URI asks for ("...?serial=AB585C"), or nil when it takes any unit.
+    static func serial(inURI uri: String) -> String? {
+        guard let value = URLComponents(string: uri)?.queryItems?.first(where: { $0.name == "serial" })?.value,
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// Serial numbers of the G2010s in `ioreg -p IOUSB -l` output. Each device starts with a "+-o Name"
+    /// line and its properties follow it.
+    static func connectedSerials(inIORegistry text: String) -> [String] {
+        var serials: [String] = []
+        var inG2010 = false
+        for line in text.split(separator: "\n") {
+            if line.contains("+-o ") {
+                inG2010 = line.contains("G2010")
+            } else if inG2010, line.contains("\"USB Serial Number\""), let eq = line.range(of: " = ") {
+                let value = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                if !value.isEmpty { serials.append(value) }
+            }
+        }
+        return serials
+    }
+
     /// Combines "is the G2010 on the USB bus" (printer on and cable fine) with the CUPS queue state.
     static func printerStatus() async -> PrinterStatus {
         guard await refreshQueue() else { return .missingQueue }
         let q = await run("/usr/bin/lpstat", ["-p", queue])
         if q.status != 0 { return .missingQueue }
-        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"])
+        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-l", "-w0"])
         if !usb.stdout.contains("G2010") { return .offline }
+        // A queue made while one unit was plugged in names that unit's serial number, and the USB
+        // backend then waits for it even when another G2010 is on the cable.
+        let plugged = connectedSerials(inIORegistry: usb.stdout)
+        if let uri = await deviceURI(of: queue), let wanted = serial(inURI: uri), !plugged.isEmpty,
+           !plugged.contains(where: { $0.caseInsensitiveCompare(wanted) == .orderedSame }) {
+            return .otherUnit
+        }
         let first = q.stdout.split(separator: "\n").first.map(String.init) ?? ""
         if first.contains("disabled") { return .stopped }
         if first.contains("now printing") { return .printing }
