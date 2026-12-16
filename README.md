@@ -4,9 +4,7 @@
 
 <h1 align="center">Print G2010</h1>
 
-<p align="center"><b>Printing for the Canon PIXMA G2010 on Apple silicon Macs</b></p>
-
-<p align="center"><i>Add your files. Pick the pages. Print, in reading order.</i></p>
+<p align="center"><b>Printing app for the Canon PIXMA G2010 on Apple silicon Macs</b></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/App-v1.3.2-8250df" alt="App: v1.3.2">
