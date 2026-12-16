@@ -35,9 +35,23 @@ extension PrinterStatus {
         case .ready: return (.green, "Printer ready", nil)
         case .printing: return (.orange, "Printer busy", nil)
         case .offline: return (.red, "Printer not found", "Turn it on and check the USB cable")
+        case .otherUnit: return (.red, "A different G2010 is plugged in", "The print queue only sends to the G2010 it was set up with")
         case .stopped: return (.red, "Print queue stopped", "Check paper and warning lights")
         case .missingQueue: return (.red, "No print queue", "Add the G2010 in System Settings")
         }
+    }
+}
+
+/// Shown next to the "different G2010" state: takes the serial number out of the print queue so any
+/// G2010 on the cable gets the jobs. macOS asks for an administrator password.
+struct UseAnyUnitButton: View {
+    @ObservedObject var model: PrintModel
+
+    var body: some View {
+        Button(model.changingQueue ? "Changing…" : "Use Any G2010") { model.useAnyUnit() }
+            .controlSize(.small)
+            .disabled(model.changingQueue)
+            .help("Let the print queue send to whichever G2010 is plugged in (asks for your Mac password once)")
     }
 }
 
@@ -209,6 +223,7 @@ struct HomeView: View {
             if let hint = badge.hint {
                 Text(hint).font(.caption).foregroundStyle(.secondary)
             }
+            if printModel.printer == .otherUnit { UseAnyUnitButton(model: printModel) }
             Spacer(minLength: 0)
         }
         .multilineTextAlignment(.center)

@@ -45,6 +45,21 @@ final class LineBuffer: @unchecked Sendable {
     }
 }
 
+/// Bytes collected from a pipe by its reading handler and, at the end, by the termination handler.
+final class OutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes = Data()
+
+    func append(_ data: Data) {
+        lock.lock(); bytes.append(data); lock.unlock()
+    }
+
+    var data: Data {
+        lock.lock(); defer { lock.unlock() }
+        return bytes
+    }
+}
+
 struct ProcessResult {
     var status: Int32
     var stdout: String
@@ -78,20 +93,37 @@ enum Engine {
             let errPipe = Pipe(), outPipe = Pipe()
             p.standardError = errPipe
             p.standardOutput = outPipe
+            // One reader per pipe, each reading until every writer has closed it (the helper and
+            // anything it started). Reading as the helper runs matters: a pipe holds only 64 KB, and a
+            // helper that writes more would wait for a reader that only came once it had exited.
+            // The result is handed back only after both readers are done, so no bytes are lost.
             let errBuf = LineBuffer(onStderrLine)
-            errPipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil } else { errBuf.append(d) }
+            let outBuf = OutputBuffer()
+            let readers = DispatchGroup()
+            func drain(_ pipe: Pipe, _ append: @escaping @Sendable (Data) -> Void) {
+                readers.enter()
+                let handle = pipe.fileHandleForReading
+                Thread.detachNewThread {
+                    while case let data = handle.availableData, !data.isEmpty { append(data) }
+                    readers.leave()
+                }
             }
+            drain(errPipe) { errBuf.append($0) }
+            drain(outPipe) { outBuf.append($0) }
             p.terminationHandler = { proc in
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                errBuf.append(errPipe.fileHandleForReading.readDataToEndOfFile())
-                errBuf.flush()
-                let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                cont.resume(returning: ProcessResult(status: proc.terminationStatus, stdout: out, stderr: errBuf.all))
+                readers.notify(queue: .global()) {
+                    errBuf.flush()
+                    let out = String(data: outBuf.data, encoding: .utf8) ?? ""
+                    cont.resume(returning: ProcessResult(status: proc.terminationStatus, stdout: out, stderr: errBuf.all))
+                }
             }
             do { try p.run() } catch {
-                cont.resume(returning: ProcessResult(status: 127, stdout: "", stderr: "\(error)"))
+                // The helper never started: close the write ends so the readers see the end.
+                try? errPipe.fileHandleForWriting.close()
+                try? outPipe.fileHandleForWriting.close()
+                readers.notify(queue: .global()) {
+                    cont.resume(returning: ProcessResult(status: 127, stdout: "", stderr: "\(error)"))
+                }
             }
         }
     }
@@ -109,6 +141,9 @@ enum PrinterStatus: Equatable {
     case ready
     case printing
     case offline
+    /// A G2010 is plugged in, but not the one whose serial number the queue names: the jobs would
+    /// wait for the other unit for ever.
+    case otherUnit
     case stopped
     case missingQueue
 
@@ -135,13 +170,80 @@ extension Engine {
         return true
     }
 
+    /// The queue's device URI: "device for Canon_G2010_series: usb://Canon/G2010%20series?serial=...".
+    static func deviceURI(of queue: String) async -> String? {
+        let r = await run("/usr/bin/lpstat", ["-v", queue])
+        let prefix = "device for \(queue): "
+        return r.stdout.split(separator: "\n").first { $0.hasPrefix(prefix) }
+            .map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// The serial number a device URI asks for ("...?serial=AB585C"), or nil when it takes any unit.
+    static func serial(inURI uri: String) -> String? {
+        guard let value = URLComponents(string: uri)?.queryItems?.first(where: { $0.name == "serial" })?.value,
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// Serial numbers of the G2010s in `ioreg -p IOUSB -l` output. Each device starts with a "+-o Name"
+    /// line and its properties follow it.
+    static func connectedSerials(inIORegistry text: String) -> [String] {
+        var serials: [String] = []
+        var inG2010 = false
+        for line in text.split(separator: "\n") {
+            if line.contains("+-o ") {
+                inG2010 = line.contains("G2010")
+            } else if inG2010, line.contains("\"USB Serial Number\""), let eq = line.range(of: " = ") {
+                let value = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                if !value.isEmpty { serials.append(value) }
+            }
+        }
+        return serials
+    }
+
+    /// The same URI without its serial number, so the USB backend takes whichever G2010 is plugged in.
+    static func anyUnitURI(_ uri: String) -> String? {
+        guard var parts = URLComponents(string: uri) else { return nil }
+        parts.queryItems = parts.queryItems?.filter { $0.name != "serial" }
+        if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
+        return parts.string
+    }
+
+    enum QueueChange { case done, cancelled, failed(String) }
+
+    /// Points the queue at any G2010 by taking the serial number out of its device URI. Changing a
+    /// queue needs an administrator, so macOS asks for the password once; after that every unit works.
+    static func useAnyUnit() async -> QueueChange {
+        guard let uri = await deviceURI(of: queue), let newURI = anyUnitURI(uri) else {
+            return .failed("Could not read the print queue's device.")
+        }
+        if newURI == uri { return .done }
+        func shell(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = "/usr/sbin/lpadmin -p \(shell(queue)) -v \(shell(newURI))"
+        let quoted = "\"" + command.replacingOccurrences(of: "\\", with: "\\\\")
+                                    .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        let r = await run("/usr/bin/osascript", ["-e", "do shell script \(quoted) with administrator privileges"])
+        if r.status == 0 { return .done }
+        // -128 is "User canceled" in the password dialog.
+        if r.stderr.contains("-128") { return .cancelled }
+        return .failed(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     /// Combines "is the G2010 on the USB bus" (printer on and cable fine) with the CUPS queue state.
     static func printerStatus() async -> PrinterStatus {
         guard await refreshQueue() else { return .missingQueue }
         let q = await run("/usr/bin/lpstat", ["-p", queue])
         if q.status != 0 { return .missingQueue }
-        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"])
+        // Only the USB devices with their properties (about 1 KB), not the host controllers (100 KB).
+        let usb = await run("/usr/sbin/ioreg", ["-p", "IOUSB", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"])
         if !usb.stdout.contains("G2010") { return .offline }
+        // A queue made while one unit was plugged in names that unit's serial number, and the USB
+        // backend then waits for it even when another G2010 is on the cable.
+        let plugged = connectedSerials(inIORegistry: usb.stdout)
+        if let uri = await deviceURI(of: queue), let wanted = serial(inURI: uri), !plugged.isEmpty,
+           !plugged.contains(where: { $0.caseInsensitiveCompare(wanted) == .orderedSame }) {
+            return .otherUnit
+        }
         let first = q.stdout.split(separator: "\n").first.map(String.init) ?? ""
         if first.contains("disabled") { return .stopped }
         if first.contains("now printing") { return .printing }
@@ -328,6 +430,27 @@ final class PrintModel: ObservableObject {
     /// Ticked files that are not already queued or printing, in list order.
     var selectedFiles: [URL] {
         files.filter { selected.contains($0) && !status($0).isActive }
+    }
+
+    /// True while macOS asks for the password to change the print queue.
+    @Published private(set) var changingQueue = false
+
+    /// Makes the queue send to whichever G2010 is plugged in (see `Engine.useAnyUnit`).
+    func useAnyUnit() {
+        guard !changingQueue else { return }
+        changingQueue = true
+        Task {
+            let result = await Engine.useAnyUnit()
+            changingQueue = false
+            switch result {
+            case .done:
+                printer = await Engine.printerStatus()
+            case .cancelled:
+                break
+            case .failed(let why):
+                if !running { state = .failed("Could not change the print queue. " + why) }
+            }
+        }
     }
 
     func monitorPrinter() async {
@@ -773,6 +896,7 @@ struct ContentView: View {
             Circle().fill(badge.color).frame(width: 9, height: 9)
             Text(badge.hint.map { "\(badge.title). \($0)" } ?? badge.title)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            if model.printer == .otherUnit { UseAnyUnitButton(model: model) }
         }
     }
 
